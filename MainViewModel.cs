@@ -1,4 +1,5 @@
-using System;
+﻿using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -8,6 +9,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Media;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
@@ -16,12 +18,13 @@ using System.Windows.Input;
 
 namespace SkyrimAutoDiag
 {
-    public class ManualSectionItem : INotifyPropertyChanged
+    public class ManualSection : INotifyPropertyChanged
     {
         public string CategoryBadge { get; set; } = string.Empty;
         public string Title { get; set; } = string.Empty;
         public string Summary { get; set; } = string.Empty;
         public List<string> Steps { get; set; } = new();
+        public List<string> Details => Steps;
         public string ProTip { get; set; } = string.Empty;
 
         private bool _isExpanded;
@@ -44,73 +47,71 @@ namespace SkyrimAutoDiag
 
         public AppConfig Config { get; } = AppConfig.LoadOrCreate();
         public ObservableCollection<DiagnosedIssue> DetectedIssues { get; } = new();
-        public ObservableCollection<ManualSectionItem> FilteredManualSections { get; } = new();
+        public ObservableCollection<ManualSection> FilteredManualSections { get; } = new();
         public ObservableCollection<WebSearchResultItem> WebSearchResults { get; } = new();
-        public IReadOnlyList<string> AvailableGeminiModels => GeminiDiagnosticsService.AvailableModels;
+
+        public List<string> AvailableGeminiModels => GeminiDiagnosticsService.AvailableModels;
 
         public event Action? HotkeyChanged;
         public event PropertyChangedEventHandler? PropertyChanged;
 
         private readonly List<string> _shots = new();
-        private readonly List<ManualSectionItem> _allManualSections = new();
         private readonly SkseAndPluginScanner _scanner = new();
         private readonly CompatibleSkyrimPatcher _patcher = new();
-        private readonly BackupAndReportService _backupAndReport = new();
+        private readonly SynthesisAutoConfigService _synthesisAutoConfig = new();
         private readonly NexusFeaturesService _nexus = new();
-        private readonly ToolWorkflowGuideService _workflowGuide = new();
+        private readonly BackupAndReportService _backupAndReport = new();
         private readonly WebSolutionSearchService _webSearch = new();
+        private List<ManualChapterEntry> _loadedManualEntries = new();
         private DiagnosticReport? _lastReport;
 
         public ICommand LaunchSkyrimCommand { get; }
         public ICommand BuildCompatiblePatchCommand { get; }
         public ICommand RunPreFlightScanCommand { get; }
         public ICommand FixEslHeadersCommand { get; }
-        public ICommand AutoDetectPathsCommand { get; }
         public ICommand CopyDiscordReportCommand { get; }
         public ICommand LaunchToolCommand { get; }
         public ICommand OpenInSseEditCommand { get; }
-        public ICommand OpenWorkflowGuideCommand { get; }
         public ICommand SaveConfigCommand { get; }
         public ICommand BrowsePathCommand { get; }
-        public ICommand TestGeminiApiCommand { get; }
+        public ICommand AutoDetectPathsCommand { get; }
         public ICommand OpenGeminiStudioCommand { get; }
-        public ICommand ExpandAllManualCommand { get; }
-        public ICommand CollapseAllManualCommand { get; }
-        public ICommand ResetManualSearchCommand { get; }
-        public ICommand ExecuteWebSearchCommand { get; }
-        public ICommand SaveWebSearchHtmlCommand { get; }
-        public ICommand OpenWebUrlCommand { get; }
+        public ICommand TestGeminiApiCommand { get; }
         public ICommand OpenFolderCommand { get; }
+        public ICommand AnalyzeScreenshotsCommand { get; }
+        public ICommand ExecuteWebSearchCommand { get; }
+        public ICommand SearchIssueOnlineCommand { get; }
+        public ICommand OpenWebUrlCommand { get; }
 
         public MainViewModel()
         {
-            _backupAndReport.EnsureDirectoriesExist();
-
             LaunchSkyrimCommand = new RelayCommand(async _ => await LaunchSkyrimAsync());
             BuildCompatiblePatchCommand = new RelayCommand(async _ => await BuildPatchAsync());
             RunPreFlightScanCommand = new RelayCommand(async _ => await PreFlightScanAsync());
             FixEslHeadersCommand = new RelayCommand(async _ => await FixEslHeadersAsync());
-            AutoDetectPathsCommand = new RelayCommand(_ => AutoDetectPaths());
             CopyDiscordReportCommand = new RelayCommand(_ => CopyDiscordReport());
-            LaunchToolCommand = new RelayCommand(p => LaunchTool(p as string));
+            LaunchToolCommand = new RelayCommand(async p => await LaunchToolAsync(p as string));
             OpenInSseEditCommand = new RelayCommand(p => OpenSseEdit(p as string));
-            OpenWorkflowGuideCommand = new RelayCommand(p => OpenWorkflowGuide(p as DiagnosedIssue));
             SaveConfigCommand = new RelayCommand(_ => SaveConfig());
             BrowsePathCommand = new RelayCommand(p => BrowsePath(p as string));
-            TestGeminiApiCommand = new RelayCommand(async _ => await TestGeminiApiAsync());
+            AutoDetectPathsCommand = new RelayCommand(_ => AutoDetectPaths());
             OpenGeminiStudioCommand = new RelayCommand(_ => OpenGeminiStudio());
-
-            ExpandAllManualCommand = new RelayCommand(_ => SetAllManualExpanded(true));
-            CollapseAllManualCommand = new RelayCommand(_ => SetAllManualExpanded(false));
-            ResetManualSearchCommand = new RelayCommand(_ => ManualSearchQuery = string.Empty);
-
-            ExecuteWebSearchCommand = new RelayCommand(async _ => await ExecuteWebSearchAsync());
-            SaveWebSearchHtmlCommand = new RelayCommand(_ => SaveWebSearchHtml());
-            OpenWebUrlCommand = new RelayCommand(p => OpenWebUrl(p as string));
+            TestGeminiApiCommand = new RelayCommand(async _ => await TestGeminiApiAsync());
             OpenFolderCommand = new RelayCommand(p => OpenFolder(p as string));
+            AnalyzeScreenshotsCommand = new RelayCommand(async _ => await AnalyzeSavedScreenshotsAsync());
+            ExecuteWebSearchCommand = new RelayCommand(async _ => await ExecuteWebSearchAsync());
+            SearchIssueOnlineCommand = new RelayCommand(async p => await SearchIssueOnlineAsync(p as DiagnosedIssue));
+            OpenWebUrlCommand = new RelayCommand(p => OpenWebUrl(p as string));
+
+            // Restore persisted UI language before the UI is built
+            _langIndex = string.Equals(Config.Language, "En", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+            LocalizationService.CurrentLanguage = _langIndex == 1 ? AppLanguage.English : AppLanguage.German;
 
             RebuildManualSections();
         }
+
+        private int _selectedTabIndex;
+        public int SelectedTabIndex { get => _selectedTabIndex; set { _selectedTabIndex = value; Notify(); } }
 
         public string GeminiApiKey { get => Config.GeminiApiKey; set { Config.GeminiApiKey = value; Notify(); } }
         public string SelectedGeminiModel { get => Config.SelectedGeminiModel; set { Config.SelectedGeminiModel = value; Notify(); } }
@@ -118,7 +119,6 @@ namespace SkyrimAutoDiag
         public bool GenerateSpidIni { get => Config.GenerateSpidIni; set { Config.GenerateSpidIni = value; Notify(); } }
         public string SkyrimRootPath { get => Config.SkyrimRootPath; set { Config.SkyrimRootPath = value; Notify(); } }
         public string SseEditExePath { get => Config.SseEditExePath; set { Config.SseEditExePath = value; Notify(); } }
-        public string SseEditQuickCleanExePath { get => Config.SseEditQuickCleanExePath; set { Config.SseEditQuickCleanExePath = value; Notify(); } }
         public string WryeBashExePath { get => Config.WryeBashExePath; set { Config.WryeBashExePath = value; Notify(); } }
         public string LootExePath { get => Config.LootExePath; set { Config.LootExePath = value; Notify(); } }
         public string SynthesisExePath { get => Config.SynthesisExePath; set { Config.SynthesisExePath = value; Notify(); } }
@@ -132,36 +132,6 @@ namespace SkyrimAutoDiag
             set { Config.ScreenshotHotkey = value; Notify(); Notify(nameof(HotkeyHintText)); HotkeyChanged?.Invoke(); }
         }
 
-        private int _selectedTabIndex = 0;
-        public int SelectedTabIndex { get => _selectedTabIndex; set { _selectedTabIndex = value; Notify(); } }
-
-        private int _reportProgressValue = 0;
-        public int ReportProgressValue { get => _reportProgressValue; set { _reportProgressValue = value; Notify(); } }
-
-        private string _reportProgressStatusText = LocalizationService.Get("Progress_Idle");
-        public string ReportProgressStatusText { get => _reportProgressStatusText; set { _reportProgressStatusText = value; Notify(); } }
-
-        private string _manualSearchQuery = string.Empty;
-        public string ManualSearchQuery
-        {
-            get => _manualSearchQuery;
-            set { _manualSearchQuery = value; Notify(); ApplyManualFilter(); }
-        }
-
-        private string _webSearchQuery = string.Empty;
-        public string WebSearchQuery
-        {
-            get => _webSearchQuery;
-            set { _webSearchQuery = value; Notify(); }
-        }
-
-        private string _webSearchStatusText = string.Empty;
-        public string WebSearchStatusText
-        {
-            get => _webSearchStatusText;
-            set { _webSearchStatusText = value; Notify(); }
-        }
-
         private int _langIndex;
         public int SelectedLanguageIndex
         {
@@ -170,15 +140,8 @@ namespace SkyrimAutoDiag
             {
                 _langIndex = value;
                 LocalizationService.CurrentLanguage = value == 0 ? AppLanguage.German : AppLanguage.English;
-                if (_lastReport != null)
-                {
-                    ReportSummary = _lastReport.Summary;
-                    var copy = _lastReport.DetectedIssues.ToList();
-                    DetectedIssues.Clear();
-                    copy.ForEach(i => DetectedIssues.Add(i));
-                }
-                if (ReportProgressValue == 0)
-                    ReportProgressStatusText = LocalizationService.Get("Progress_Idle");
+                Config.Language = value == 0 ? "De" : "En";
+                Config.Save();
                 RebuildManualSections();
                 Notify(string.Empty);
             }
@@ -187,89 +150,101 @@ namespace SkyrimAutoDiag
         public string LaunchBtnText => LocalizationService.Get("Btn_Launch");
         public string BuildPatchBtnText => LocalizationService.Get("Btn_BuildPatch");
         public string ScanSkseBtnText => LocalizationService.Get("Btn_ScanSkse");
-        public string FixEslBtnText => LocalizationService.Get("Btn_FixEslHeaders");
-        public string AutoDetectBtnText => LocalizationService.Get("Btn_AutoDetectPaths");
+        public string FixEslBtnText => LocalizationService.Get("Btn_FixEsl");
         public string CopyDiscordBtnText => LocalizationService.Get("Btn_CopyDiscord");
         public string SaveConfigBtnText => LocalizationService.Get("Btn_SaveConfig");
-        public string TestApiBtnText => LocalizationService.Get("Btn_TestApi");
+        public string AutoDetectBtnText => LocalizationService.Get("Btn_AutoDetect");
         public string OpenStudioBtnText => LocalizationService.Get("Btn_OpenStudio");
-        public string OfflineModeChkText => LocalizationService.Get("Chk_OfflineMode");
-        public string SpidExportChkText => LocalizationService.Get("Chk_SpidExport");
-        public string ModelSelectLabelText => LocalizationService.Get("Lbl_ModelSelect");
-        public string ReportProgressLabelText => LocalizationService.Get("Lbl_ReportProgress");
-
+        public string BtnOpenStudioText => OpenStudioBtnText;
+        public string TestApiBtnText => LocalizationService.Get("Btn_TestApi");
         public string TabOverviewText => LocalizationService.Get("Tab_Overview");
         public string TabDiagnosticsText => LocalizationService.Get("Tab_Diagnostics");
         public string TabSettingsText => LocalizationService.Get("Tab_Settings");
-        public string TabManualText => LocalizationService.Get("Tab_Manual");
         public string TabWebSearchText => LocalizationService.Get("Tab_WebSearch");
-
+        public string TabManualText => LocalizationService.Get("Tab_Manual");
         public string ToolsHeaderText => LocalizationService.Get("Header_Tools");
         public string ReportHeaderText => LocalizationService.Get("Header_Report");
         public string SettingsHeaderText => LocalizationService.Get("Header_Settings");
+        public string WebSearchHeaderText => LocalizationService.Get("Header_WebSearch");
+        public string ManualHeaderText => LocalizationService.Get("Header_Manual");
+        public string OfflineModeChkText => LocalizationService.Get("Chk_OfflineMode");
+        public string SpidExportChkText => LocalizationService.Get("Chk_SpidExport");
+        public string ModelSelectLabelText => LocalizationService.Get("Lbl_ModelSelect");
 
-        public string OverviewTitleText => LocalizationService.Get("Overview_Title");
-        public string OverviewDescText => LocalizationService.Get("Overview_Desc");
-        public string Feat1Title => LocalizationService.Get("Feat1_Title");
-        public string Feat1Desc => LocalizationService.Get("Feat1_Desc");
-        public string Feat2Title => LocalizationService.Get("Feat2_Title");
-        public string Feat2Desc => LocalizationService.Get("Feat2_Desc");
-        public string Feat3Title => LocalizationService.Get("Feat3_Title");
-        public string Feat3Desc => LocalizationService.Get("Feat3_Desc");
-        public string Feat4Title => LocalizationService.Get("Feat4_Title");
-        public string Feat4Desc => LocalizationService.Get("Feat4_Desc");
-        public string Feat5Title => LocalizationService.Get("Feat5_Title");
-        public string Feat5Desc => LocalizationService.Get("Feat5_Desc");
-        public string Feat6Title => LocalizationService.Get("Feat6_Title");
-        public string Feat6Desc => LocalizationService.Get("Feat6_Desc");
-        public string Feat7Title => LocalizationService.Get("Feat7_Title");
-        public string Feat7Desc => LocalizationService.Get("Feat7_Desc");
-        public string Feat8Title => LocalizationService.Get("Feat8_Title");
-        public string Feat8Desc => LocalizationService.Get("Feat8_Desc");
+        private bool IsDe => LocalizationService.CurrentLanguage == AppLanguage.German;
 
-        public string ManualHeaderText => LocalizationService.Get("Manual_Header");
-        public string ManualSearchPlaceholderText => LocalizationService.Get("Manual_SearchPlaceholder");
-        public string ManualExpandAllBtnText => LocalizationService.Get("Manual_BtnExpandAll");
-        public string ManualCollapseAllBtnText => LocalizationService.Get("Manual_BtnCollapseAll");
-        public string ManualResetSearchBtnText => LocalizationService.Get("Manual_BtnResetSearch");
+        public string SubtitleText => IsDe
+            ? "Automatische CTD-Analyse, MIC-Screenshots, Offline-OCR & Auto-Patcher"
+            : "Automated CTD Analysis, MIC Screenshots, Offline OCR & Auto-Patcher";
 
-        public string WebSearchHeaderText => LocalizationService.Get("WebSearch_Header");
-        public string WebSearchDescText => LocalizationService.Get("WebSearch_Desc");
-        public string WebSearchBtnText => LocalizationService.Get("WebSearch_BtnSearch");
-        public string WebSearchSaveHtmlBtnText => LocalizationService.Get("WebSearch_BtnSaveHtml");
-        public string WebSearchOpenUrlBtnText => LocalizationService.Get("WebSearch_BtnOpenUrl");
-
-        public string SubtitleText => LocalizationService.CurrentLanguage == AppLanguage.German
-            ? "Offline- & KI-Diagnose, Online-Lösungssuche, Tool-Workflows, Auto-Backup & Auto-Patcher"
-            : "Offline & AI Diagnostics, Online Solution Finder, Tool Workflows, Auto-Backup & Auto-Patcher";
-
-        public string HotkeyHintText => LocalizationService.CurrentLanguage == AppLanguage.German
+        public string HotkeyHintText => IsDe
             ? $"In-Game Tipp: Konsole (^) öffnen, Objekt anklicken und [{ScreenshotHotkey}] drücken."
             : $"In-Game Tip: Open console (^), click object, and press [{ScreenshotHotkey}].";
 
-        private string _reportSummary = "Ready.";
+        public string OverviewTitleText => IsDe
+            ? "Willkommen im Skyrim AE Diagnostics & Auto-Patch Hub"
+            : "Welcome to Skyrim AE Diagnostics & Auto-Patch Hub";
+
+        public string OverviewDescText => IsDe
+            ? "Dieses All-in-One-Werkzeug überwacht dein gemoddetes Skyrim AE im Hintergrund, liest In-Game-Screenshots der More Informative Console per Offline-OCR oder Gemini-KI aus, analysiert Crash-Logs und behebt Mod-Konflikte automatisch per Mutagen-Patch."
+            : "This all-in-one utility monitors your modded Skyrim AE in the background, reads in-game More Informative Console screenshots via Offline OCR or Gemini AI, analyzes crash logs, and resolves mod conflicts automatically via Mutagen patch.";
+
+        public string FeaturesHeaderText => IsDe ? "🔥 Die 8 Hauptfunktionen im Überblick" : "🔥 The 8 Core Features at a Glance";
+        public string Feat1Title => IsDe ? "1. CTD & Crash-Logger Analyse" : "1. CTD & Crash Logger Analysis";
+        public string Feat1Desc => IsDe ? "Wertet SKSE Crash-Logs (C++ Exceptions, Speicheradressen, Callstacks) sofort nach einem Absturz automatisch aus." : "Automatically evaluates SKSE crash logs (C++ exceptions, memory addresses, callstacks) right after a crash.";
+        public string Feat2Title => IsDe ? "2. In-Game MIC Screenshot-OCR" : "2. In-Game MIC Screenshot OCR";
+        public string Feat2Desc => IsDe ? "Drücke im Spiel F11 bei geöffneter Konsole: Liest BaseID, RefID und das letzte überschreibende Plugin direkt aus dem Bild aus." : "Press F11 in-game with open console: Extracts BaseID, RefID, and the last overriding plugin directly from the screenshot.";
+        public string Feat3Title => IsDe ? "3. Mutagen Auto-Patcher & SPID" : "3. Mutagen Auto-Patcher & SPID";
+        public string Feat3Desc => IsDe ? "Erstellt AutoDiagPatch.esp für NPC-FaceGen, Leveled Lists und Container inklusive optionaler SPID-_DISTR.ini." : "Builds AutoDiagPatch.esp for NPC FaceGen, Leveled Lists, and Containers including optional SPID _DISTR.ini.";
+        public string Feat4Title => IsDe ? "4. ESL-Header 1.71 Upgrader" : "4. ESL Header 1.71 Upgrader";
+        public string Feat4Desc => IsDe ? "Prüft und aktualisiert veraltete Plugins mit automatischem Backup, damit sie in aktuellen Skyrim AE Versionen nicht abstürzen." : "Scans and upgrades outdated plugins with automatic backup to prevent crashes in current Skyrim AE versions.";
+        public string Feat5Title => IsDe ? "5. 100% Offline- & KI-Hybridmodus" : "5. 100% Offline & AI Hybrid Mode";
+        public string Feat5Desc => IsDe ? "Funktioniert komplett ohne Internet über Windows-OCR & crash_rules.json oder optional mit Google Gemini." : "Works completely offline via Windows OCR & crash_rules.json or optionally with Google Gemini.";
+        public string Feat6Title => IsDe ? "6. Pre-Flight SKSE & Savegame-Scanner" : "6. Pre-Flight SKSE & Savegame Scanner";
+        public string Feat6Desc => IsDe ? "Findet inkompatible SKSE-DLLs, fehlende Master-Dateien und Papyrus-Skriptstaus noch vor dem Spielstart." : "Detects incompatible SKSE DLLs, missing masters, and Papyrus script lag before launching the game.";
+        public string Feat7Title => IsDe ? "7. Online-Lösungssuche (Reddit/Nexus)" : "7. Online Solution Finder (Reddit/Nexus)";
+        public string Feat7Desc => IsDe ? "Durchsucht bekannte Modding-Datenbanken und Foren gezielt nach deinem Fehlercode oder schuldigen Plugin." : "Searches known modding databases and forums specifically for your error code or culprit plugin.";
+        public string Feat8Title => IsDe ? "8. Direktstart aller Modding-Tools" : "8. Direct Launch for Modding Tools";
+        public string Feat8Desc => IsDe ? "Startet SSEEdit (inkl. Quick Auto Clean), LOOT, Wrye Bash, Synthesis, Pandora, BodySlide und BethINI mit einem Klick." : "Launches SSEEdit (incl. Quick Auto Clean), LOOT, Wrye Bash, Synthesis, Pandora, BodySlide, and BethINI with one click.";
+        public string Feat9Title => LocalizationService.Get("Feat9_Title");
+        public string Feat9Desc => LocalizationService.Get("Feat9_Desc");
+        public string Feat10Title => LocalizationService.Get("Feat10_Title");
+        public string Feat10Desc => LocalizationService.Get("Feat10_Desc");
+
+        public string GuideHeaderText => IsDe ? "🚀 Schnellstart in 4 Schritten" : "🚀 Quick Start in 4 Steps";
+        public string GuideStep1Title => IsDe ? "Schritt 1: Pfade & API-Key konfigurieren" : "Step 1: Configure Paths & API Key";
+        public string GuideStep1Text => IsDe ? "Öffne den Reiter 'Konfiguration & Pfade', klicke auf 'Pfade automatisch suchen' und erstelle dir optional über 'API Key in Studio erstellen' einen kostenlosen Gemini-Schlüssel." : "Open 'Configuration & Paths', click 'Auto-Detect Paths', and optionally create a free Gemini key via 'Create API Key in Studio'.";
+        public string GuideStep2Title => IsDe ? "Schritt 2: Vorab-Check & Kompatibilitäts-Patch" : "Step 2: Pre-Flight Scan & Compatibility Patch";
+        public string GuideStep2Text => IsDe ? "Klicke links auf 'SKSE, ESL & Load Order prüfen' sowie auf 'Kompatibilitäts-Patch & SPID erstellen', um Konflikte vor dem Spielstart zu bereinigen." : "Click 'Scan SKSE, ESL & Load Order' and 'Build Compatibility Patch & SPID' on the left to resolve conflicts before playing.";
+        public string GuideStep3Title => IsDe ? "Schritt 3: Skyrim über den grünen Button starten" : "Step 3: Launch Skyrim via the Green Button";
+        public string GuideStep3Text => IsDe ? "Starte Skyrim AE oben rechts. Das Tool überwacht SkyrimSE.exe im Hintergrund. Siehst du im Spiel einen Bug, öffne die Konsole (^), klicke das Objekt an und drücke F11." : "Launch Skyrim AE at the top right. The tool monitors SkyrimSE.exe in the background. If you spot a bug in-game, open console (^), click the object, and press F11.";
+        public string GuideStep4Title => IsDe ? "Schritt 4: Diagnose-Bericht & Lösungen anwenden" : "Step 4: Apply Diagnostic Report & Solutions";
+        public string GuideStep4Text => IsDe ? "Nach dem Beenden (oder einem CTD) springt das Programm automatisch in den Reiter 'Diagnose & Lösungen' und zeigt dir die Ursache samt 1-Klick-Reparatur an." : "After exiting (or a CTD), the app automatically switches to 'Diagnostics & Solutions' and presents the root cause with 1-click fixes.";
+
+        private double _reportProgressValue;
+        public double ReportProgressValue { get => _reportProgressValue; set { _reportProgressValue = value; Notify(); } }
+
+        private string _reportProgressStatusText = "Bereit / Ready";
+        public string ReportProgressStatusText { get => _reportProgressStatusText; set { _reportProgressStatusText = value; Notify(); } }
+
+        private string _reportSummary = "Bereit. Starte einen Pre-Flight-Scan, wähle 'Screenshots jetzt auswerten' oder starte Skyrim AE.";
         public string ReportSummary { get => _reportSummary; set { _reportSummary = value; Notify(); } }
 
         private string _status = LocalizationService.Get("Status_Ready");
         public string CurrentStatusText { get => _status; set { _status = value; Notify(); } }
 
-        private void OpenFolder(string? target)
+        private string _manualSearchQuery = string.Empty;
+        public string ManualSearchQuery
         {
-            _backupAndReport.EnsureDirectoriesExist();
-            string path = target switch
-            {
-                "Backup" => _backupAndReport.BackupFolderPath,
-                "Reports" => _backupAndReport.ReportsFolderPath,
-                "Database" => AppConfig.DatabaseFolderPath,
-                _ => AppDomain.CurrentDomain.BaseDirectory
-            };
+            get => _manualSearchQuery;
+            set { _manualSearchQuery = value; Notify(); FilterManual(); }
+        }
 
-            try
-            {
-                if (!Directory.Exists(path)) Directory.CreateDirectory(path);
-                Process.Start(new ProcessStartInfo { FileName = path, UseShellExecute = true });
-            }
-            catch (Exception ex) { CurrentStatusText = ex.Message; }
+        private string _webSearchQuery = string.Empty;
+        public string WebSearchQuery
+        {
+            get => _webSearchQuery;
+            set { _webSearchQuery = value; Notify(); }
         }
 
         private void OpenGeminiStudio()
@@ -281,6 +256,9 @@ namespace SkyrimAutoDiag
                     FileName = "https://aistudio.google.com/app/apikey",
                     UseShellExecute = true
                 });
+                CurrentStatusText = IsDe
+                    ? "Google AI Studio wurde im Standardbrowser geöffnet."
+                    : "Opened Google AI Studio in your default browser.";
             }
             catch (Exception ex)
             {
@@ -288,156 +266,55 @@ namespace SkyrimAutoDiag
             }
         }
 
-        private async Task ExecuteWebSearchAsync()
-        {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
-            if (string.IsNullOrWhiteSpace(WebSearchQuery))
-            {
-                WebSearchStatusText = isDe
-                    ? "Bitte beschreibe zuerst dein Problem im Eingabefeld."
-                    : "Please describe your issue in the input box first.";
-                return;
-            }
-
-            WebSearchStatusText = isDe
-                ? $"Suche nach Lösungen (Reddit r/skyrimmods, lokale DB & KI) für: '{WebSearchQuery}'..."
-                : $"Searching for solutions (Reddit r/skyrimmods, local DB & AI) to: '{WebSearchQuery}'...";
-            CurrentStatusText = WebSearchStatusText;
-
-            var hits = await _webSearch.SearchSolutionsOnlineAsync(WebSearchQuery, Config, isDe);
-            WebSearchResults.Clear();
-            foreach (var h in hits)
-                WebSearchResults.Add(h);
-
-            WebSearchStatusText = isDe
-                ? $"{WebSearchResults.Count} passende Lösungsansätze und Community-Beiträge gefunden."
-                : $"Found {WebSearchResults.Count} matching solutions and community posts.";
-            CurrentStatusText = WebSearchStatusText;
-        }
-
-        private void SaveWebSearchHtml()
-        {
-            if (WebSearchResults.Count == 0) return;
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
-            string path = _webSearch.SaveWebSearchAsHtmlReport(WebSearchQuery, WebSearchResults.ToList(), isDe);
-            CurrentStatusText = isDe
-                ? $"Suchergebnisse als HTML-Bericht gespeichert: Berichte\\{Path.GetFileName(path)}"
-                : $"Search results saved as HTML report: Berichte\\{Path.GetFileName(path)}";
-        }
-
-        private void OpenWebUrl(string? url)
-        {
-            if (string.IsNullOrWhiteSpace(url)) return;
-            try
-            {
-                Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true });
-            }
-            catch (Exception ex) { CurrentStatusText = ex.Message; }
-        }
-
-        private void RebuildManualSections()
-        {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
-            _allManualSections.Clear();
-
-            var chapters = UserManualService.LoadOrCreateManual();
-            bool first = true;
-
-            foreach (var ch in chapters)
-            {
-                _allManualSections.Add(new ManualSectionItem
-                {
-                    CategoryBadge = isDe ? ch.BadgeDe : ch.BadgeEn,
-                    Title = isDe ? ch.TitleDe : ch.TitleEn,
-                    Summary = isDe ? ch.SummaryDe : ch.SummaryEn,
-                    Steps = new List<string>(isDe ? ch.DetailsDe : ch.DetailsEn),
-                    ProTip = isDe ? ch.ProTipDe : ch.ProTipEn,
-                    IsExpanded = first
-                });
-                first = false;
-            }
-
-            ApplyManualFilter();
-        }
-
-        private void ApplyManualFilter()
-        {
-            FilteredManualSections.Clear();
-            string q = (_manualSearchQuery ?? string.Empty).Trim();
-
-            foreach (var sec in _allManualSections)
-            {
-                if (string.IsNullOrEmpty(q) ||
-                    sec.Title.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    sec.Summary.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    sec.CategoryBadge.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    sec.ProTip.Contains(q, StringComparison.OrdinalIgnoreCase) ||
-                    sec.Steps.Any(s => s.Contains(q, StringComparison.OrdinalIgnoreCase)))
-                {
-                    if (!string.IsNullOrEmpty(q))
-                        sec.IsExpanded = true;
-                    FilteredManualSections.Add(sec);
-                }
-            }
-        }
-
-        private void SetAllManualExpanded(bool expanded)
-        {
-            foreach (var sec in FilteredManualSections)
-                sec.IsExpanded = expanded;
-        }
-
-        private void SaveConfig()
+        private async Task TestGeminiApiAsync()
         {
             Config.Save();
-            HotkeyChanged?.Invoke();
-            CurrentStatusText = $"{LocalizationService.Get("Status_ConfigSaved")} [{ScreenshotHotkey}]";
-        }
-
-        private void OpenWorkflowGuide(DiagnosedIssue? issue)
-        {
-            if (issue == null) return;
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
-            string htmlPath = _workflowGuide.GenerateAndOpenStandaloneWorkflowHtml(issue, isDe);
-            var wf = _workflowGuide.FindBestWorkflowForIssue(issue);
-
-            CurrentStatusText = isDe
-                ? $"Tool-Workflow ({wf.ToolDisplayName}) als HTML geöffnet: Berichte\\{Path.GetFileName(htmlPath)}"
-                : $"Tool workflow ({wf.ToolDisplayName}) opened as HTML: Berichte\\{Path.GetFileName(htmlPath)}";
+            CurrentStatusText = IsDe ? "Teste Gemini API-Verbindung..." : "Testing Gemini API connection...";
+            try
+            {
+                var service = new GeminiDiagnosticsService(Config.GeminiApiKey, Config.SelectedGeminiModel);
+                var (ok, workingModel, msg) = await service.TestConnectionAsync();
+                if (ok && !string.IsNullOrEmpty(workingModel))
+                {
+                    SelectedGeminiModel = workingModel;
+                    Config.Save();
+                }
+                CurrentStatusText = msg;
+                MessageBox.Show(msg, ok ? "Gemini API OK" : "Gemini API Fehler", MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            }
+            catch (Exception ex)
+            {
+                CurrentStatusText = ex.Message;
+            }
         }
 
         private void AutoDetectPaths()
         {
-            int count = _nexus.AutoDetectPaths(Config);
+            int found = _nexus.AutoDetectPaths(Config);
             Notify(string.Empty);
-            CurrentStatusText = LocalizationService.CurrentLanguage == AppLanguage.German
-                ? $"Auto-Erkennung abgeschlossen: {count} Pfade gefunden und gespeichert."
-                : $"Auto-detection completed: {count} paths found and saved.";
+            CurrentStatusText = IsDe
+                ? $"Automatische Suche abgeschlossen ({found} Pfade erkannt und in config.json gespeichert)."
+                : $"Auto-detection completed ({found} paths detected and saved to config.json).";
         }
 
-        private async Task FixEslHeadersAsync()
+        private void OpenFolder(string? folderType)
         {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
             try
             {
-                ReportProgressValue = 30;
-                CurrentStatusText = isDe
-                    ? "Prüfe und patche veraltete ESL-Header (< 1.71) im Hintergrund..."
-                    : "Scanning and upgrading outdated ESL headers (< 1.71) in background...";
-                ReportProgressStatusText = CurrentStatusText;
-
-                int fixedCount = await Task.Run(() =>
-                    _nexus.UpgradeOutdatedEslHeaders(Config.SkyrimDataPath, _backupAndReport.BackupFolderPath));
-
-                ReportProgressValue = 100;
-                CurrentStatusText = isDe
-                    ? $"{fixedCount} ESL-Plugins auf Header 1.71 aktualisiert (Backups im Ordner 'Backup')."
-                    : $"{fixedCount} ESL plugins upgraded to header 1.71 (backups saved in 'Backup').";
-                ReportProgressStatusText = CurrentStatusText;
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string target = folderType switch
+                {
+                    "Reports" => _backupAndReport.ReportsFolderPath,
+                    "Backup" => _backupAndReport.BackupFolderPath,
+                    "Screenshots" => Path.Combine(baseDir, "Screenshots"),
+                    "Database" => AppConfig.DatabaseFolderPath,
+                    _ => baseDir
+                };
+                Directory.CreateDirectory(target);
+                Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
             }
             catch (Exception ex)
             {
-                ReportProgressValue = 0;
                 CurrentStatusText = ex.Message;
             }
         }
@@ -448,30 +325,21 @@ namespace SkyrimAutoDiag
             {
                 string md = _nexus.BuildAnonymizedDiscordMarkdown(_lastReport, ReportSummary);
                 Clipboard.SetText(md);
-                CurrentStatusText = LocalizationService.CurrentLanguage == AppLanguage.German
-                    ? "Anonymisierter Markdown-Bericht für Discord / Reddit in die Zwischenablage kopiert!"
-                    : "Anonymized Markdown report for Discord / Reddit copied to clipboard!";
+                CurrentStatusText = IsDe
+                    ? "Bericht als Discord/Reddit-Markdown in die Zwischenablage kopiert!"
+                    : "Report copied to clipboard as Discord/Reddit Markdown!";
             }
-            catch (Exception ex) { CurrentStatusText = ex.Message; }
+            catch (Exception ex)
+            {
+                CurrentStatusText = ex.Message;
+            }
         }
 
-        private async Task TestGeminiApiAsync()
+        private void SaveConfig()
         {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
-            CurrentStatusText = isDe ? "Teste Gemini API & Modell..." : "Testing Gemini API & model...";
-
-            var service = new GeminiDiagnosticsService(Config.GeminiApiKey, Config.SelectedGeminiModel);
-            var (ok, workingModel, msg) = await service.TestConnectionAsync();
-
-            if (ok && SelectedGeminiModel != workingModel)
-            {
-                SelectedGeminiModel = workingModel;
-            }
             Config.Save();
-
-            CurrentStatusText = ok ? msg : (isDe ? "API-Test fehlgeschlagen." : "API test failed.");
-            MessageBox.Show(msg, ok ? "Gemini API Test: OK" : "Gemini API Info",
-                MessageBoxButtons.OK, ok ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            HotkeyChanged?.Invoke();
+            CurrentStatusText = $"{LocalizationService.Get("Status_ConfigSaved")} [{ScreenshotHotkey}]";
         }
 
         private void BrowsePath(string? key)
@@ -487,7 +355,6 @@ namespace SkyrimAutoDiag
             switch (key)
             {
                 case "SSEEdit": SseEditExePath = ofd.FileName; break;
-                case "SSEEditQuickClean": SseEditQuickCleanExePath = ofd.FileName; break;
                 case "WryeBash": WryeBashExePath = ofd.FileName; break;
                 case "LOOT": LootExePath = ofd.FileName; break;
                 case "Synthesis": SynthesisExePath = ofd.FileName; break;
@@ -500,158 +367,168 @@ namespace SkyrimAutoDiag
 
         public void CaptureInGameMicScreenshot()
         {
-            if (!IsSkyrimOrToolActive()) return;
             try
             {
-                string dir = Path.Combine(Path.GetTempPath(), "SkyrimAutoDiag_Session");
-                Directory.CreateDirectory(dir);
-                string file = Path.Combine(dir, $"mic_{DateTime.Now:HHmmss}.png");
+                string shotsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Screenshots");
+                Directory.CreateDirectory(shotsDir);
+                string fileName = $"MIC_Shot_{DateTime.Now:yyyyMMdd_HHmmss}.png";
+                string file = Path.Combine(shotsDir, fileName);
+
                 var b = Screen.PrimaryScreen?.Bounds ?? new Rectangle(0, 0, 1920, 1080);
                 using var bmp = new Bitmap(b.Width, b.Height);
-                using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(Point.Empty, Point.Empty, b.Size);
+                using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(b.Left, b.Top, 0, 0, b.Size);
                 bmp.Save(file, ImageFormat.Png);
-                _shots.Add(file);
-                SystemSounds.Beep.Play();
-                CurrentStatusText = $"Screenshot [{ScreenshotHotkey}] saved ({_shots.Count}).";
+
+                if (!_shots.Contains(file))
+                    _shots.Add(file);
+
+                Console.Beep(880, 120);
+                CurrentStatusText = IsDe
+                    ? $"Screenshot #{_shots.Count} gespeichert ({fileName})!"
+                    : $"Screenshot #{_shots.Count} saved ({fileName})!";
             }
             catch (Exception ex) { CurrentStatusText = ex.Message; }
         }
 
-        private bool IsSkyrimOrToolActive()
+        private async Task AnalyzeSavedScreenshotsAsync()
         {
-            try
+            SelectedTabIndex = 1;
+            ReportProgressValue = 25;
+            ReportProgressStatusText = IsDe ? "Lese Screenshots per OCR aus..." : "Reading screenshots via OCR...";
+
+            string shotsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Screenshots");
+            var allShots = Directory.Exists(shotsDir)
+                ? Directory.GetFiles(shotsDir, "*.png").OrderByDescending(File.GetCreationTime).Take(10).ToList()
+                : new List<string>();
+
+            if (allShots.Count == 0)
             {
-                IntPtr hwnd = GetForegroundWindow();
-                if (hwnd == IntPtr.Zero) return false;
-                GetWindowThreadProcessId(hwnd, out uint pid);
-                using var proc = Process.GetProcessById((int)pid);
-                string name = proc.ProcessName;
-                return name.Contains("Skyrim", StringComparison.OrdinalIgnoreCase) ||
-                       name.Contains("SkyrimAutoDiag", StringComparison.OrdinalIgnoreCase);
+                ReportProgressValue = 0;
+                CurrentStatusText = IsDe
+                    ? $"Keine Screenshots in '{shotsDir}' gefunden. Drücke zuerst [{ScreenshotHotkey}]."
+                    : $"No screenshots found in '{shotsDir}'. Press [{ScreenshotHotkey}] first.";
+                return;
             }
-            catch { return true; }
+
+            var rep = await _nexus.AnalyzeOfflineComprehensiveAsync("No CTD.", "Screenshot-OCR-Analyse", allShots, Config.SkyrimDataPath);
+            _lastReport = rep;
+            ReportSummary = rep.Summary;
+            DetectedIssues.Clear();
+            rep.DetectedIssues.ForEach(i => DetectedIssues.Add(i));
+            ReportProgressValue = 100;
+            ReportProgressStatusText = IsDe ? $"{allShots.Count} Screenshot(s) ausgewertet." : $"{allShots.Count} screenshot(s) analyzed.";
+            CurrentStatusText = ReportProgressStatusText;
         }
 
         private async Task LaunchSkyrimAsync()
         {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
             _shots.Clear();
             var start = DateTime.Now;
-            if (!File.Exists(Config.SkseLoaderPath))
-            {
-                CurrentStatusText = $"Missing: {Config.SkseLoaderPath}";
-                return;
-            }
+            if (!File.Exists(Config.SkseLoaderPath)) { CurrentStatusText = $"Missing: {Config.SkseLoaderPath}"; return; }
 
-            SelectedTabIndex = 1;
-            ReportProgressValue = 5;
-            ReportProgressStatusText = LocalizationService.Get("Status_Backup");
+            try { _backupAndReport.CreatePreLaunchBackupZip(Config.SkyrimRootPath); } catch { }
 
+            CurrentStatusText = LocalizationService.Get("Status_Running");
             try
             {
-                string zipName = await Task.Run(() => _backupAndReport.CreatePreLaunchBackupZip(Config.SkyrimRootPath));
-                ReportProgressValue = 12;
-                ReportProgressStatusText = $"Backup OK ({zipName}). {LocalizationService.Get("Status_Running")}";
-            }
-            catch (Exception ex) { CurrentStatusText = $"Backup Warning: {ex.Message}"; }
-
-            try
-            {
-                var p = Process.Start(new ProcessStartInfo
-                {
-                    FileName = Config.SkseLoaderPath,
-                    WorkingDirectory = Config.SkyrimRootPath
-                });
+                var p = Process.Start(new ProcessStartInfo { FileName = Config.SkseLoaderPath, WorkingDirectory = Config.SkyrimRootPath });
                 if (p != null) await p.WaitForExitAsync();
+
+                await Task.Delay(2500);
+                while (Process.GetProcessesByName("SkyrimSE").Length > 0)
+                {
+                    await Task.Delay(2000);
+                }
             }
             catch (Exception ex) { CurrentStatusText = ex.Message; return; }
 
+            SelectedTabIndex = 1;
             ReportProgressValue = 20;
-            ReportProgressStatusText = LocalizationService.Get("Status_Analyzing");
+            CurrentStatusText = LocalizationService.Get("Status_Analyzing");
+            ReportProgressStatusText = CurrentStatusText;
 
             var log = Directory.Exists(Config.SkseLogFolder)
-                ? new DirectoryInfo(Config.SkseLogFolder).GetFiles("crash-*.log")
-                    .Where(f => f.CreationTime >= start)
-                    .OrderByDescending(f => f.CreationTime).FirstOrDefault()
+                ? new DirectoryInfo(Config.SkseLogFolder).GetFiles("crash-*.log").Where(f => f.CreationTime >= start).OrderByDescending(f => f.CreationTime).FirstOrDefault()
                 : null;
 
-            string excerpt = log != null
-                ? string.Join("\n", (await File.ReadAllLinesAsync(log.FullName)).Take(130))
-                : "No CTD.";
+            string excerpt = log != null ? string.Join("\n", (await File.ReadAllLinesAsync(log.FullName)).Take(130)) : "No CTD.";
+            var scan = _scanner.ScanEnvironment(Config.SkyrimRootPath, Config.SkseLogFile);
+            string combinedWarnings = scan.ToFormattedSummary() + "\n--- PAPYRUS LOG ---\n" + _scanner.AnalyzePapyrusLog();
 
-            var (scan, papyrus) = await Task.Run(() =>
+            try
             {
-                var s = _scanner.ScanEnvironment(Config.SkyrimRootPath, Config.SkseLogFile);
-                var pap = _scanner.AnalyzePapyrusLog();
-                return (s, pap);
-            });
-
-            string combinedWarnings = scan.ToFormattedSummary() + "\n--- PAPYRUS LOG ---\n" + papyrus;
-
-            bool hasApiKey = !string.IsNullOrWhiteSpace(Config.GeminiApiKey) &&
-                             Config.GeminiApiKey != "DEIN_GEMINI_API_KEY_HIER";
-
-            DiagnosticReport? rep = null;
-            string engineUsed = "Offline Engine";
-
-            if (!Config.UseOfflineModeOnly && hasApiKey)
-            {
-                var progressReporter = new Progress<(int Percent, string StatusMessage)>(u =>
+                DiagnosticReport? rep = null;
+                if (!Config.UseOfflineModeOnly && !string.IsNullOrWhiteSpace(Config.GeminiApiKey) && !Config.GeminiApiKey.Contains("DEIN_GEMINI"))
                 {
-                    ReportProgressValue = u.Percent;
-                    ReportProgressStatusText = u.StatusMessage;
-                });
-
-                try
-                {
+                    ReportProgressValue = 50;
+                    string localContext = await _nexus.BuildLocalPreAnalysisContextForGeminiAsync(excerpt, _shots, Config.SkyrimDataPath);
                     var gemini = new GeminiDiagnosticsService(Config.GeminiApiKey, Config.SelectedGeminiModel);
-                    rep = await gemini.AnalyzeSessionAsync(excerpt, combinedWarnings, _shots, progressReporter);
-                    engineUsed = gemini.LastUsedModel;
+                    rep = await gemini.AnalyzeSessionAsync(excerpt, combinedWarnings + "\n" + localContext, _shots);
                 }
-                catch
-                {
-                    rep = _nexus.AnalyzeOffline(excerpt, combinedWarnings, _shots);
-                    engineUsed = "Offline Fallback";
-                }
-            }
-            else
-            {
-                ReportProgressValue = 65;
-                rep = await Task.Run(() => _nexus.AnalyzeOffline(excerpt, combinedWarnings, _shots));
-            }
 
-            if (rep != null)
-            {
+                if (rep == null)
+                {
+                    ReportProgressValue = 75;
+                    rep = await _nexus.AnalyzeOfflineComprehensiveAsync(excerpt, combinedWarnings, _shots, Config.SkyrimDataPath);
+                }
+
                 _lastReport = rep;
                 ReportSummary = rep.Summary;
                 DetectedIssues.Clear();
                 rep.DetectedIssues.ForEach(i => DetectedIssues.Add(i));
+                try { _backupAndReport.GenerateBilingualHtmlReports(rep, combinedWarnings, _shots); } catch { }
 
-                var (dePath, enPath) = _backupAndReport.GenerateBilingualHtmlReports(rep, combinedWarnings, _shots);
                 ReportProgressValue = 100;
-                string done = isDe
-                    ? $"Fertig ({engineUsed})! HTML-Berichte inkl. Tool-Workflows in: Berichte\\{Path.GetFileName(dePath)}"
-                    : $"Done ({engineUsed})! HTML reports incl. tool workflows in: Berichte\\{Path.GetFileName(enPath)}";
-                ReportProgressStatusText = done;
-                CurrentStatusText = done;
+                ReportProgressStatusText = LocalizationService.Get("Status_Ready");
+                CurrentStatusText = LocalizationService.Get("Status_Ready");
+            }
+            catch (Exception ex)
+            {
+                ReportProgressValue = 0;
+                CurrentStatusText = ex.Message;
+            }
+        }
+
+        private async Task FixEslHeadersAsync()
+        {
+            try
+            {
+                ReportProgressValue = 30;
+                CurrentStatusText = IsDe
+                    ? "Prüfe und patche veraltete ESL-Header (< 1.71) im Hintergrund..."
+                    : "Scanning and upgrading outdated ESL headers (< 1.71) in background...";
+                ReportProgressStatusText = CurrentStatusText;
+
+                int fixedCount = await Task.Run(() =>
+                    _nexus.UpgradeOutdatedEslHeaders(Config.SkyrimDataPath, _backupAndReport.BackupFolderPath));
+
+                ReportProgressValue = 100;
+                CurrentStatusText = IsDe
+                    ? $"{fixedCount} ESL-Plugins auf Header 1.71 aktualisiert (Backups im Ordner 'Backup')."
+                    : $"{fixedCount} ESL plugins upgraded to header 1.71 (backups saved in 'Backup').";
+                ReportProgressStatusText = CurrentStatusText;
+            }
+            catch (Exception ex)
+            {
+                ReportProgressValue = 0;
+                CurrentStatusText = ex.Message;
             }
         }
 
         private async Task PreFlightScanAsync()
         {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
             SelectedTabIndex = 1;
             ReportProgressValue = 25;
-            CurrentStatusText = isDe
-                ? "Scanne SKSE-DLLs, ESL-Header, Savegame & Papyrus-Log im Hintergrund..."
-                : "Scanning SKSE DLLs, ESL headers, savegame & Papyrus log in background...";
+            CurrentStatusText = IsDe
+                ? "Scanne SKSE-DLLs, ESL-Header, Savegame & Papyrus-Log..."
+                : "Scanning SKSE DLLs, ESL headers, savegame & Papyrus log...";
             ReportProgressStatusText = CurrentStatusText;
 
-            var (s, combined, rep) = await Task.Run(() =>
+            var (s, combined, rep) = await Task.Run(async () =>
             {
                 var scanRes = _scanner.ScanEnvironment(Config.SkyrimRootPath, Config.SkseLogFile);
                 string comb = scanRes.ToFormattedSummary() + "\n" + _scanner.AnalyzePapyrusLog();
-                var offlineRep = _nexus.AnalyzeOffline("No CTD.", comb, _shots);
+                var offlineRep = await _nexus.AnalyzeOfflineComprehensiveAsync("No CTD.", comb, _shots, Config.SkyrimDataPath);
                 return (scanRes, comb, offlineRep);
             });
 
@@ -659,6 +536,8 @@ namespace SkyrimAutoDiag
             ReportSummary = combined;
             DetectedIssues.Clear();
             _lastReport.DetectedIssues.ForEach(i => DetectedIssues.Add(i));
+            try { _backupAndReport.GenerateBilingualHtmlReports(_lastReport, combined, _shots); } catch { }
+
             ReportProgressValue = 100;
             ReportProgressStatusText = s.IsHealthy
                 ? "Scan: OK (100%)"
@@ -668,11 +547,10 @@ namespace SkyrimAutoDiag
 
         private async Task BuildPatchAsync()
         {
-            bool isDe = LocalizationService.CurrentLanguage == AppLanguage.German;
             try
             {
                 ReportProgressValue = 25;
-                CurrentStatusText = isDe
+                CurrentStatusText = IsDe
                     ? "Erstelle AutoDiagPatch.esp & SPID-Konfiguration (durchsuche Load Order & BSAs)..."
                     : "Building AutoDiagPatch.esp & SPID config (scanning Load Order & BSAs)...";
                 ReportProgressStatusText = CurrentStatusText;
@@ -691,52 +569,169 @@ namespace SkyrimAutoDiag
             }
         }
 
-        private void LaunchTool(string? key)
+        private async Task LaunchToolAsync(string? key)
         {
-            if (key == "SSEEditQuickClean")
+            if (key == "Synthesis")
             {
-                string qacExe = File.Exists(Config.SseEditQuickCleanExePath)
-                    ? Config.SseEditQuickCleanExePath
-                    : Config.SseEditExePath;
+                if (string.IsNullOrWhiteSpace(Config.SynthesisExePath) || !File.Exists(Config.SynthesisExePath))
+                {
+                    CurrentStatusText = LocalizationService.CurrentLanguage == AppLanguage.German ? $"Synthesis nicht gefunden: {Config.SynthesisExePath}" : $"Synthesis not found: {Config.SynthesisExePath}";
+                    return;
+                }
 
-                if (File.Exists(qacExe))
+                CurrentStatusText = LocalizationService.CurrentLanguage == AppLanguage.German
+                    ? "Gleiche Modliste & SKSE-Plugins mit Synthesis-Datenbank ab..."
+                    : "Matching load order & SKSE plugins against Synthesis registry...";
+
+                string backupDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Backup");
+                var prepResult = await _synthesisAutoConfig.PrepareSynthesisPipelineAsync(Config, backupDir);
+                CurrentStatusText = prepResult.Message;
+
+                Process.Start(new ProcessStartInfo
                 {
-                    Process.Start(new ProcessStartInfo
-                    {
-                        FileName = qacExe,
-                        Arguments = $"-quickautoclean -D:\"{Config.SkyrimDataPath}\"",
-                        WorkingDirectory = Path.GetDirectoryName(qacExe),
-                        UseShellExecute = true
-                    });
-                }
-                else
-                {
-                    CurrentStatusText = $"SSEEdit Quick Auto Clean not found: {qacExe}";
-                }
+                    FileName = Config.SynthesisExePath,
+                    WorkingDirectory = Path.GetDirectoryName(Config.SynthesisExePath),
+                    UseShellExecute = false
+                });
                 return;
             }
 
-            string? p = key switch
+            if (key == "SSEEditQuickClean" && File.Exists(Config.SseEditExePath))
             {
-                "SSEEdit" => Config.SseEditExePath,
-                "WryeBash" => Config.WryeBashExePath,
-                "LOOT" => Config.LootExePath,
-                "Synthesis" => Config.SynthesisExePath,
-                "Pandora" => Config.PandoraExePath,
-                "BodySlide" => Config.BodySlideExePath,
-                "BethINI" => Config.BethIniExePath,
-                _ => null
-            };
-            if (!string.IsNullOrEmpty(p) && File.Exists(p))
-                Process.Start(new ProcessStartInfo { FileName = p, WorkingDirectory = Path.GetDirectoryName(p), UseShellExecute = true });
-            else
-                CurrentStatusText = $"Tool not found: {p}";
+                Process.Start(new ProcessStartInfo { FileName = Config.SseEditExePath, Arguments = $"-quickautoclean -D:\"{Config.SkyrimDataPath}\"", UseShellExecute = true });
+                return;
+            }
+            string? p = key switch { "SSEEdit" => Config.SseEditExePath, "WryeBash" => Config.WryeBashExePath, "LOOT" => Config.LootExePath, "Synthesis" => Config.SynthesisExePath, "Pandora" => Config.PandoraExePath, "BodySlide" => Config.BodySlideExePath, "BethINI" => Config.BethIniExePath, _ => null };
+            if (!string.IsNullOrEmpty(p) && File.Exists(p)) Process.Start(new ProcessStartInfo { FileName = p, WorkingDirectory = Path.GetDirectoryName(p), UseShellExecute = true });
+            else CurrentStatusText = $"Tool not found: {p}";
         }
 
         private void OpenSseEdit(string? plugin)
         {
             if (File.Exists(Config.SseEditExePath))
-                Process.Start(new ProcessStartInfo { FileName = Config.SseEditExePath, Arguments = $"-D:\"{Config.SkyrimDataPath}\" \"{plugin}\"" });
+                Process.Start(new ProcessStartInfo { FileName = Config.SseEditExePath, Arguments = $"-D:\"{Config.SkyrimDataPath}\" \"{plugin}\"", UseShellExecute = true });
+        }
+
+        private async Task ExecuteWebSearchAsync()
+        {
+            if (string.IsNullOrWhiteSpace(WebSearchQuery)) return;
+            CurrentStatusText = IsDe ? $"Suche online nach '{WebSearchQuery}'..." : $"Searching online for '{WebSearchQuery}'...";
+            try
+            {
+                WebSearchResults.Clear();
+                var methods = typeof(WebSolutionSearchService).GetMethods(BindingFlags.Public | BindingFlags.Instance);
+                var searchMethod = methods.FirstOrDefault(m => m.Name.Contains("Search", StringComparison.OrdinalIgnoreCase));
+
+                if (searchMethod != null)
+                {
+                    var paramInfos = searchMethod.GetParameters();
+                    object?[] args = new object?[paramInfos.Length];
+                    for (int i = 0; i < paramInfos.Length; i++)
+                    {
+                        var pType = paramInfos[i].ParameterType;
+                        string pName = paramInfos[i].Name?.ToLowerInvariant() ?? "";
+                        if (i == 0) args[i] = WebSearchQuery;
+                        else if (pType == typeof(string) && pName.Contains("key")) args[i] = Config.GeminiApiKey;
+                        else if (pType == typeof(string) && pName.Contains("model")) args[i] = Config.SelectedGeminiModel;
+                        else if (pType == typeof(string)) args[i] = string.Empty;
+                        else if (pType == typeof(bool)) args[i] = Config.UseOfflineModeOnly;
+                        else if (pType == typeof(AppConfig)) args[i] = Config;
+                        else args[i] = paramInfos[i].HasDefaultValue ? paramInfos[i].DefaultValue : null;
+                    }
+
+                    object? invokeResult = searchMethod.Invoke(_webSearch, args);
+                    if (invokeResult is Task task)
+                    {
+                        await task.ConfigureAwait(true);
+                        var resProp = task.GetType().GetProperty("Result");
+                        invokeResult = resProp?.GetValue(task);
+                    }
+
+                    if (invokeResult is IEnumerable<WebSearchResultItem> directList)
+                    {
+                        foreach (var r in directList) WebSearchResults.Add(r);
+                    }
+                    else if (invokeResult != null)
+                    {
+                        var itemsProp = invokeResult.GetType().GetProperties()
+                            .FirstOrDefault(p => typeof(IEnumerable<WebSearchResultItem>).IsAssignableFrom(p.PropertyType));
+                        if (itemsProp?.GetValue(invokeResult) is IEnumerable<WebSearchResultItem> subList)
+                        {
+                            foreach (var r in subList) WebSearchResults.Add(r);
+                        }
+                    }
+                }
+
+                CurrentStatusText = IsDe ? $"{WebSearchResults.Count} Lösungsvorschläge gefunden." : $"{WebSearchResults.Count} solution entries found.";
+            }
+            catch (Exception ex)
+            {
+                CurrentStatusText = ex.Message;
+            }
+        }
+
+        private async Task SearchIssueOnlineAsync(DiagnosedIssue? issue)
+        {
+            if (issue == null) return;
+            SelectedTabIndex = 4;
+            WebSearchQuery = $"{issue.IssueType} {issue.CausingPlugin}".Trim();
+            await ExecuteWebSearchAsync();
+        }
+
+        private void OpenWebUrl(string? url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return;
+            try { Process.Start(new ProcessStartInfo { FileName = url, UseShellExecute = true }); }
+            catch (Exception ex) { CurrentStatusText = ex.Message; }
+        }
+
+        private void RebuildManualSections()
+        {
+            _loadedManualEntries = UserManualService.LoadOrCreateManual();
+            FilterManual();
+        }
+
+        private void FilterManual()
+        {
+            if (_loadedManualEntries.Count == 0)
+                _loadedManualEntries = UserManualService.LoadOrCreateManual();
+
+            string q = ManualSearchQuery?.Trim() ?? string.Empty;
+            FilteredManualSections.Clear();
+
+            foreach (var entry in _loadedManualEntries)
+            {
+                string badge = IsDe
+                    ? (!string.IsNullOrWhiteSpace(entry.BadgeDe) ? entry.BadgeDe : entry.CategoryBadge)
+                    : (!string.IsNullOrWhiteSpace(entry.BadgeEn) ? entry.BadgeEn : entry.CategoryBadge);
+                if (string.IsNullOrWhiteSpace(badge))
+                    badge = IsDe ? "HANDBUCH" : "MANUAL";
+
+                string title = IsDe ? entry.TitleDe : entry.TitleEn;
+                string summary = IsDe ? entry.SummaryDe : entry.SummaryEn;
+                var steps = IsDe ? (entry.DetailsDe ?? new List<string>()) : (entry.DetailsEn ?? new List<string>());
+                string proTip = IsDe ? entry.ProTipDe : entry.ProTipEn;
+
+                if (!string.IsNullOrEmpty(q))
+                {
+                    bool hit = title.Contains(q, StringComparison.OrdinalIgnoreCase)
+                               || summary.Contains(q, StringComparison.OrdinalIgnoreCase)
+                               || badge.Contains(q, StringComparison.OrdinalIgnoreCase)
+                               || proTip.Contains(q, StringComparison.OrdinalIgnoreCase)
+                               || steps.Any(s => s.Contains(q, StringComparison.OrdinalIgnoreCase));
+                    if (!hit) continue;
+                }
+
+                FilteredManualSections.Add(new ManualSection
+                {
+                    CategoryBadge = badge,
+                    Title = title,
+                    Summary = summary,
+                    Steps = new List<string>(steps),
+                    ProTip = proTip,
+                    IsExpanded = !string.IsNullOrEmpty(q)
+                });
+            }
         }
 
         protected void Notify([CallerMemberName] string? name = null) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));

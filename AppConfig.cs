@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text.Json;
 
@@ -9,6 +9,8 @@ namespace SkyrimAutoDiag
         public string GeminiApiKey { get; set; } = "DEIN_GEMINI_API_KEY_HIER";
         public string SelectedGeminiModel { get; set; } = GeminiDiagnosticsService.DefaultModel;
         public bool UseOfflineModeOnly { get; set; } = false;
+        // UI language persisted between runs ("De" / "En"); see PR: language persistence
+        public string Language { get; set; } = "De";
         public bool GenerateSpidIni { get; set; } = true;
         public string ScreenshotHotkey { get; set; } = "F11";
         public string SkyrimRootPath { get; set; } = @"C:\Program Files (x86)\Steam\steamapps\common\Skyrim Special Edition";
@@ -27,7 +29,7 @@ namespace SkyrimAutoDiag
 
         public string SkseLogFolder => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
-            "My Games", "Skyrim Special Edition", "SKSE");
+            "My Games", (System.IO.Directory.Exists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games", "Skyrim Special Edition GOG")) && !System.IO.Directory.Exists(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "My Games", "Skyrim Special Edition")) ? "Skyrim Special Edition GOG" : "Skyrim Special Edition"), "SKSE");
 
         public string SkseLogFile => Path.Combine(SkseLogFolder, "skse64.log");
 

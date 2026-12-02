@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Threading.Tasks;
 using System.Windows;
 
 namespace SkyrimAutoDiag
@@ -7,34 +8,45 @@ namespace SkyrimAutoDiag
     {
         protected override void OnStartup(StartupEventArgs e)
         {
+            // Load persisted UI language before anything else so early messages are localized too
+            var startupConfig = AppConfig.LoadOrCreate();
+            LocalizationService.CurrentLanguage = string.Equals(startupConfig.Language, "En", StringComparison.OrdinalIgnoreCase)
+                ? AppLanguage.English
+                : AppLanguage.German;
+
+            // Verhindert, dass sich das Programm bei unerwarteten Fehlern einfach schließt
+            this.DispatcherUnhandledException += (s, args) =>
+            {
+                MessageBox.Show(
+                    string.Format(LocalizationService.Get("App_ErrorBody"), args.Exception.Message),
+                    LocalizationService.Get("App_ErrorTitle"),
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                args.Handled = true;
+            };
+
+            TaskScheduler.UnobservedTaskException += (s, args) =>
+            {
+                args.SetObserved();
+            };
+
+            // Wichtig: Fenster darf sich nicht schließen, wenn der SplashScreen geschlossen wird!
+            this.ShutdownMode = ShutdownMode.OnExplicitShutdown;
+
             base.OnStartup(e);
 
-            // Verhindert, dass WPF das Programm beendet, sobald sich der SplashScreen schließt!
-            ShutdownMode = ShutdownMode.OnExplicitShutdown;
+            var splash = new SplashScreenWindow();
+            bool? accepted = splash.ShowDialog();
 
-            try
+            if (accepted == true)
             {
-                var splash = new SplashScreenWindow();
-                bool? result = splash.ShowDialog();
-
-                if (result == true || splash.IsConfirmed)
-                {
-                    var main = new MainWindow();
-                    
-                    // Jetzt das echte Hauptfenster festlegen und normalen Shutdown-Modus aktivieren
-                    MainWindow = main;
-                    ShutdownMode = ShutdownMode.OnMainWindowClose;
-                    
-                    main.Show();
-                }
-                else
-                {
-                    Shutdown();
-                }
+                var mainWindow = new MainWindow();
+                this.MainWindow = mainWindow;
+                this.ShutdownMode = ShutdownMode.OnMainWindowClose;
+                mainWindow.Show();
             }
-            catch (Exception ex)
+            else
             {
-                MessageBox.Show($"Kritischer Fehler: {ex.Message}\n{ex.StackTrace}");
                 Shutdown();
             }
         }
